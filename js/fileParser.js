@@ -31,35 +31,59 @@ function loadScript(src) {
   });
 }
 
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`Tempo esgotado carregando ${label}. Verifique sua conexão.`)), ms)
+    )
+  ]);
+}
+
 async function ensurePdfJs() {
   if (pdfjsLoaded) return pdfjsLoaded;
-  pdfjsLoaded = loadScript(
-    `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VERSION}/pdf.min.js`
+  pdfjsLoaded = withTimeout(
+    loadScript(`https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VERSION}/pdf.min.js`),
+    15000,
+    'PDF.js'
   ).then(() => {
     window.pdfjsLib.GlobalWorkerOptions.workerSrc =
       `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VERSION}/pdf.worker.min.js`;
+  }).catch((err) => {
+    pdfjsLoaded = null; // permite retry numa próxima tentativa
+    throw err;
   });
   return pdfjsLoaded;
 }
 
 async function ensureJsZip() {
   if (jszipLoaded) return jszipLoaded;
-  jszipLoaded = loadScript(
-    `https://cdnjs.cloudflare.com/ajax/libs/jszip/${JSZIP_VERSION}/jszip.min.js`
-  );
+  jszipLoaded = withTimeout(
+    loadScript(`https://cdnjs.cloudflare.com/ajax/libs/jszip/${JSZIP_VERSION}/jszip.min.js`),
+    15000,
+    'JSZip'
+  ).catch((err) => {
+    jszipLoaded = null;
+    throw err;
+  });
   return jszipLoaded;
 }
 
 async function ensureLibarchive() {
   if (libarchiveLoaded) return libarchiveLoaded;
-  libarchiveLoaded = loadScript(
-    `https://cdnjs.cloudflare.com/ajax/libs/libarchive.js/${LIBARCHIVE_VERSION}/main.js`
+  libarchiveLoaded = withTimeout(
+    loadScript(`https://cdnjs.cloudflare.com/ajax/libs/libarchive.js/${LIBARCHIVE_VERSION}/main.js`),
+    15000,
+    'o leitor de .cbr'
   ).then(() => {
     if (window.Archive && window.Archive.init) {
       window.Archive.init({
         workerUrl: `https://cdnjs.cloudflare.com/ajax/libs/libarchive.js/${LIBARCHIVE_VERSION}/worker-bundle.js`
       });
     }
+  }).catch((err) => {
+    libarchiveLoaded = null;
+    throw err;
   });
   return libarchiveLoaded;
 }
@@ -97,19 +121,35 @@ class PdfParser {
 
   static async create(arrayBuffer) {
     await ensurePdfJs();
-    const pdfDoc = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const pdfDoc = await withTimeout(
+      window.pdfjsLib.getDocument({ data: arrayBuffer }).promise,
+      20000,
+      'o PDF'
+    );
     return new PdfParser(pdfDoc);
   }
 
-  /** Renderiza a página em um canvas com DPR para nitidez. */
+  /**
+   * Renderiza a página em um canvas com DPR para nitidez, limitando a
+   * resolução final para não estourar memória em dispositivos móveis
+   * (um canvas de dezenas de megapixels pode travar o render no WebView).
+   */
   async getPage(index, maxDpr = 2) {
     const pageNum = index + 1;
     const page = await this.pdfDoc.getPage(pageNum);
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-    const viewport = page.getViewport({ scale: 1.5 * dpr });
+    const baseViewport = page.getViewport({ scale: 1.5 * dpr });
+
+    const MAX_DIMENSION = 2400; // px, por lado
+    const largestSide = Math.max(baseViewport.width, baseViewport.height);
+    const extraScale = largestSide > MAX_DIMENSION ? MAX_DIMENSION / largestSide : 1;
+    const viewport = extraScale < 1
+      ? page.getViewport({ scale: 1.5 * dpr * extraScale })
+      : baseViewport;
+
     const canvas = document.createElement('canvas');
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
     const ctx = canvas.getContext('2d');
     await page.render({ canvasContext: ctx, viewport }).promise;
     page.cleanup();

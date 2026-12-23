@@ -42,6 +42,29 @@ function promisify(request) {
   });
 }
 
+/** Traduz erros de quota do IndexedDB numa mensagem acionável para o usuário. */
+function friendlyStorageError(err) {
+  const name = err && (err.name || '');
+  if (name === 'QuotaExceededError' || /quota/i.test(err?.message || '')) {
+    return new Error(
+      'Espaço de armazenamento do navegador insuficiente para este arquivo. ' +
+      'Libere espaço no dispositivo, remova outras HQs da estante, ou tente um arquivo menor.'
+    );
+  }
+  return err;
+}
+
+/** Relata quanta cota de storage está disponível, quando o navegador suporta. */
+export async function getStorageEstimate() {
+  if (!navigator.storage?.estimate) return null;
+  try {
+    const { usage, quota } = await navigator.storage.estimate();
+    return { usage, quota, available: quota - usage };
+  } catch {
+    return null;
+  }
+}
+
 export const Storage = {
   /**
    * Salva (ou atualiza) uma HQ completa.
@@ -49,7 +72,11 @@ export const Storage = {
    */
   async saveComic(comic) {
     const store = await tx(STORE_COMICS, 'readwrite');
-    return promisify(store.put(comic));
+    try {
+      return await promisify(store.put(comic));
+    } catch (err) {
+      throw friendlyStorageError(err);
+    }
   },
 
   async getComic(id) {

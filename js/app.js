@@ -1,7 +1,7 @@
 // app.js — Orquestrador: estado da aplicação, navegação entre estante/leitor,
 // atalhos de teclado, registro do Service Worker e ligação dos módulos.
 
-import { Storage } from './storage.js';
+import { Storage, getStorageEstimate } from './storage.js';
 import { createParser } from './fileParser.js';
 import { PageFlip } from './pageFlip.js';
 import { detectRegions, applySpotlight, updateMagnifier } from './bubbleDetector.js';
@@ -165,9 +165,24 @@ async function handleFiles(files) {
 }
 
 async function importFile(file) {
+  // Checagem preventiva de espaço: evita processar o arquivo inteiro (parse
+  // pesado de CBZ/CBR/PDF) só para descobrir no final que não cabe no disco.
+  const estimate = await getStorageEstimate();
+  if (estimate && estimate.available < file.size * 1.15) {
+    showToast(
+      `Espaço insuficiente para "${file.name}" (${formatBytes(file.size)}). ` +
+      `Libere espaço ou remova outras HQs da estante.`,
+      5000
+    );
+    return;
+  }
+
   showToast(`Importando ${file.name}…`);
+  let parser = null;
   try {
-    const { parser, type } = await createParser(file);
+    const created = await createParser(file);
+    parser = created.parser;
+    const type = created.type;
     const coverBlob = await parser.getCoverBlob();
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -181,12 +196,17 @@ async function importFile(file) {
       lastPage: 0,
       addedAt: Date.now()
     });
-
-    parser.destroy();
   } catch (err) {
     console.error(err);
-    showToast(`Erro ao importar ${file.name}: ${err.message || 'formato inválido'}`);
+    showToast(`Erro ao importar ${file.name}: ${err.message || 'formato inválido'}`, 5000);
+  } finally {
+    parser?.destroy();
   }
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 // ===================== LEITOR =====================
@@ -207,6 +227,10 @@ async function openComic(id) {
 
     state.currentParserWrapper = { parser, type };
 
+    if (!parser.totalPages || parser.totalPages < 1) {
+      throw new Error('Arquivo não contém páginas legíveis.');
+    }
+
     const doublePageDefault = await Storage.getPref('doublePage', isLandscapeDesktop());
 
     state.pageFlip = new PageFlip(el.flipContainer, state.currentParserWrapper, {
@@ -219,13 +243,22 @@ async function openComic(id) {
     el.pageSlider.value = String(state.pageFlip.currentPage + 1);
     setDoubleButtonState(doublePageDefault);
 
-    await state.pageFlip.render();
+    // Timeout de segurança: a 1ª renderização de página pode travar (ex.:
+    // worker do PDF.js engasgado) sem lançar exceção. Depois de 25s sem
+    // concluir, mostramos erro em vez de deixar o spinner preso para sempre.
+    await Promise.race([
+      state.pageFlip.render(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Tempo esgotado ao renderizar a página.')), 25000)
+      )
+    ]);
+
     el.loadingIndicator.hidden = true;
     startImmersiveTimer();
   } catch (err) {
     console.error(err);
     el.loadingIndicator.hidden = true;
-    showToast(`Erro ao abrir: ${err.message || 'formato inválido'}`);
+    showToast(`Erro ao abrir: ${err.message || 'formato inválido'}`, 5000);
     switchView('shelf');
   }
 }
