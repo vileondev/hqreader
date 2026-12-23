@@ -1,15 +1,17 @@
 // app.js — Orquestrador: estado da aplicação, navegação entre estante/leitor,
 // atalhos de teclado, registro do Service Worker e ligação dos módulos.
 
-import { Storage, getStorageEstimate } from './storage.js';
-import { createParser } from './fileParser.js';
-import { PageFlip } from './pageFlip.js';
-import { detectRegions, applySpotlight } from './bubbleDetector.js';
+import { Storage, getStorageEstimate } from './storage.js?v=7';
+import { createParser } from './fileParser.js?v=7';
+import { PageFlip } from './pageFlip.js?v=7';
+import { detectRegions, applySpotlight } from './bubbleDetector.js?v=7';
 
 // ---------- Registro do Service Worker ----------
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch((err) => {
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+      reg.update().catch(() => {});
+    }).catch((err) => {
       console.warn('Falha ao registrar Service Worker:', err);
     });
   });

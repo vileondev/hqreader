@@ -14,7 +14,7 @@
 // incremente CACHE_VERSION — isso dispara o 'activate' que limpa o cache
 // antigo e evita assets obsoletos presos no dispositivo do usuário.
 
-const CACHE_VERSION = 'hq-reader-shell-v6';
+const CACHE_VERSION = 'hq-reader-shell-v7';
 const APP_SHELL = [
   './',
   './index.html',
@@ -35,10 +35,16 @@ const NETWORK_FIRST_RE = /\.(html|css|js|json)$/;
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_VERSION).then((cache) =>
-      cache.addAll(APP_SHELL).catch((err) => {
-        // Não deixa uma falha pontual de precache impedir a instalação do SW.
-        console.warn('Precache parcial:', err);
-      })
+      Promise.all(
+        APP_SHELL.map((url) =>
+          fetch(url, { cache: 'no-cache' })
+            .then((resp) => (resp.ok ? cache.put(url, resp) : null))
+            .catch((err) => {
+              // Não deixa uma falha pontual de precache impedir a instalação do SW.
+              console.warn('Precache parcial:', url, err);
+            })
+        )
+      )
     )
   );
   self.skipWaiting();
@@ -73,10 +79,14 @@ self.addEventListener('fetch', (event) => {
   const isAppCode = NETWORK_FIRST_RE.test(url.pathname) || url.pathname.endsWith('/');
 
   if (isAppCode) {
-    // Network First: tenta a rede (versão mais nova); cai para o cache só
-    // se estiver offline ou a rede falhar.
+    // Network First ignorando cache HTTP antigo: sempre busca a versão mais
+    // nova do servidor e cai para o cache apenas se estiver offline.
+    const networkFetch = request.mode === 'navigate'
+      ? fetch(request)
+      : fetch(request.url, { cache: 'no-cache', credentials: 'same-origin' });
+
     event.respondWith(
-      fetch(request)
+      networkFetch
         .then((response) => {
           if (response && response.status === 200) {
             const clone = response.clone();
@@ -84,7 +94,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(request))
+        .catch(() => caches.match(request, { ignoreSearch: true }))
     );
   } else {
     // Cache First para assets estáticos (ícones): raramente mudam, prioriza
