@@ -5,11 +5,13 @@
 
 const PDFJS_VERSION = '3.11.174';
 const JSZIP_VERSION = '3.10.1';
-const LIBARCHIVE_VERSION = '1.3.0';
+const LIBARCHIVE_VERSION = '2.0.2';
 
 let pdfjsLoaded = null;
 let jszipLoaded = null;
 let libarchiveLoaded = null;
+let libarchiveArchive = null;
+let libarchiveWorkerBlobUrl = null;
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -17,7 +19,7 @@ function loadScript(src) {
     if (existing) {
       if (existing.dataset.loaded) return resolve();
       existing.addEventListener('load', () => resolve());
-      existing.addEventListener('error', reject);
+      existing.addEventListener('error', () => reject(new Error(`Falha ao carregar script: ${src}`)));
       return;
     }
     const script = document.createElement('script');
@@ -26,7 +28,7 @@ function loadScript(src) {
       script.dataset.loaded = 'true';
       resolve();
     };
-    script.onerror = reject;
+    script.onerror = () => reject(new Error(`Falha ao carregar script: ${src}`));
     document.head.appendChild(script);
   });
 }
@@ -94,18 +96,44 @@ async function ensureJsZip() {
 
 async function ensureLibarchive() {
   if (libarchiveLoaded) return libarchiveLoaded;
+  const baseUrl = `https://cdn.jsdelivr.net/npm/libarchive.js@${LIBARCHIVE_VERSION}/dist`;
+  const moduleUrl = `${baseUrl}/libarchive.js`;
+  const workerUrl = `${baseUrl}/worker-bundle.js`;
+  const wasmUrl = `${baseUrl}/libarchive.wasm`;
+
   libarchiveLoaded = withTimeout(
-    loadScript(`https://cdnjs.cloudflare.com/ajax/libs/libarchive.js/${LIBARCHIVE_VERSION}/main.js`),
-    15000,
+    (async () => {
+      const [{ Archive }, workerResp] = await Promise.all([
+        import(moduleUrl),
+        fetch(workerUrl)
+      ]);
+      if (!Archive) {
+        throw new Error('Módulo libarchive.js não exportou Archive.');
+      }
+      if (!workerResp.ok) {
+        throw new Error(`HTTP ${workerResp.status} ao carregar o worker de .cbr.`);
+      }
+      const workerCode = await workerResp.text();
+      // O worker roda via Blob URL (same-origin); apontar explicitamente o
+      // libarchive.wasm para o CDN evita o erro de resolver "blob:libarchive.wasm".
+      const patchedWorkerCode = workerCode.replace(
+        'new URL("libarchive.wasm",import.meta.url).href',
+        JSON.stringify(wasmUrl)
+      );
+      if (libarchiveWorkerBlobUrl) {
+        URL.revokeObjectURL(libarchiveWorkerBlobUrl);
+      }
+      libarchiveWorkerBlobUrl = URL.createObjectURL(
+        new Blob([patchedWorkerCode], { type: 'application/javascript' })
+      );
+      Archive.init({ workerUrl: libarchiveWorkerBlobUrl });
+      libarchiveArchive = Archive;
+    })(),
+    25000,
     'o leitor de .cbr'
-  ).then(() => {
-    if (window.Archive && window.Archive.init) {
-      window.Archive.init({
-        workerUrl: `https://cdnjs.cloudflare.com/ajax/libs/libarchive.js/${LIBARCHIVE_VERSION}/worker-bundle.js`
-      });
-    }
-  }).catch((err) => {
+  ).catch((err) => {
     libarchiveLoaded = null;
+    libarchiveArchive = null;
     throw err;
   });
   return libarchiveLoaded;
@@ -239,49 +267,94 @@ class ZipParser {
 
 // ===================== CBR (RAR, via libarchive.js WASM) =====================
 
+function mimeTypeForImage(name) {
+  const lower = String(name).toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return 'application/octet-stream';
+}
+
 class RarParser {
   constructor(archive, imageEntries) {
     this.archive = archive;
-    this.imageEntries = imageEntries; // [{ path, fileObj }]
+    this.imageEntries = imageEntries; // [{ path, name, fileObj }]
     this.totalPages = imageEntries.length;
     this._urlCache = new Map();
+    this._blobCache = new Map();
   }
 
-  static async create(arrayBuffer) {
+  static async create(arrayBuffer, fileName = 'archive.cbr') {
     await ensureLibarchive();
-    const archive = await window.Archive.open(new Blob([arrayBuffer]));
-    const filesObj = await archive.getFilesArray();
-    const entries = filesObj
-      .map((f) => ({ path: f.file.name, fileObj: f.file }))
-      .filter((f) => IMAGE_EXT_RE.test(f.path));
-    entries.sort((a, b) => naturalSort(a.path, b.path));
-    if (entries.length === 0) {
-      throw new Error('Nenhuma imagem encontrada no arquivo .cbr.');
+    const archive = await withTimeout(
+      libarchiveArchive.open(new File([arrayBuffer], fileName)),
+      30000,
+      'o arquivo .cbr'
+    );
+    try {
+      const filesObj = await withTimeout(
+        archive.getFilesArray(),
+        30000,
+        'o índice do arquivo .cbr'
+      );
+      const entries = filesObj
+        .map((f) => ({
+          path: `${f.path || ''}${f.file.name}`,
+          name: f.file.name,
+          fileObj: f.file
+        }))
+        .filter((f) => IMAGE_EXT_RE.test(f.name));
+      entries.sort((a, b) => naturalSort(a.path, b.path));
+      if (entries.length === 0) {
+        throw new Error('Nenhuma imagem encontrada no arquivo .cbr.');
+      }
+      return new RarParser(archive, entries);
+    } catch (err) {
+      archive.close?.();
+      throw err;
     }
-    return new RarParser(archive, entries);
+  }
+
+  async _extractBlob(index) {
+    if (this._blobCache.has(index)) {
+      return this._blobCache.get(index);
+    }
+    const entry = this.imageEntries[index];
+    const file = await entry.fileObj.extract();
+    if (!file) {
+      throw new Error(`Não foi possível extrair a página ${index + 1} do arquivo .cbr.`);
+    }
+    const mime = mimeTypeForImage(entry.name);
+    const blob = file instanceof Blob
+      ? (file.type === mime ? file : new Blob([file], { type: mime }))
+      : new Blob([file], { type: mime });
+    // Guarda apenas a capa no cache de blob para evitar duplicar páginas em memória.
+    if (index === 0) this._blobCache.set(0, blob);
+    return blob;
   }
 
   async getPage(index) {
     if (this._urlCache.has(index)) {
       return { type: 'image', src: this._urlCache.get(index) };
     }
-    const entry = this.imageEntries[index];
-    const file = await entry.fileObj.extract();
-    const blob = file instanceof Blob ? file : new Blob([file]);
+    const blob = await this._extractBlob(index);
     const url = URL.createObjectURL(blob);
     this._urlCache.set(index, url);
     return { type: 'image', src: url };
   }
 
   async getCoverBlob() {
-    const page = await this.getPage(0);
-    const resp = await fetch(page.src);
-    return resp.blob();
+    return this._extractBlob(0);
   }
 
   destroy() {
     for (const url of this._urlCache.values()) URL.revokeObjectURL(url);
     this._urlCache.clear();
+    this._blobCache.clear();
+    this.archive?.close?.();
+    this.archive = null;
   }
 }
 
@@ -333,7 +406,7 @@ export async function createParser(file, onProgress = () => {}) {
   } else if (type === 'zip') {
     parser = await ZipParser.create(arrayBuffer);
   } else if (type === 'rar') {
-    parser = await RarParser.create(arrayBuffer);
+    parser = await RarParser.create(arrayBuffer, file.name || 'archive.cbr');
   } else {
     throw new Error('Formato de arquivo não suportado.');
   }

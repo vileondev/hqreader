@@ -260,14 +260,22 @@ async function openComic(id) {
     setDoubleButtonState(doublePageDefault);
 
     // Timeout de segurança: a 1ª renderização de página pode travar (ex.:
-    // worker do PDF.js engasgado) sem lançar exceção. Depois de 25s sem
+    // worker do PDF.js engasgado) sem lançar exceção. Depois de 40s sem
     // concluir, mostramos erro em vez de deixar o spinner preso para sempre.
-    await Promise.race([
-      state.pageFlip.render(),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Tempo esgotado ao renderizar a página.')), 40000)
-      )
-    ]);
+    let renderTimeoutId = null;
+    try {
+      await Promise.race([
+        state.pageFlip.render(),
+        new Promise((_, reject) => {
+          renderTimeoutId = setTimeout(
+            () => reject(new Error('Tempo esgotado ao renderizar a página.')),
+            40000
+          );
+        })
+      ]);
+    } finally {
+      clearTimeout(renderTimeoutId);
+    }
 
     el.loadingIndicator.hidden = true;
     startImmersiveTimer();
