@@ -50,7 +50,27 @@
       </button>
       <span id="reader-title" class="reader-title"></span>
       <span id="reader-page-indicator" class="reader-page-indicator"></span>
+      <button id="btn-settings" class="icon-btn" aria-label="Configurações de leitura" aria-expanded="false" title="Configurações">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
     </header>
+
+    <div id="reader-settings-panel" class="reader-settings-panel" hidden>
+      <div class="settings-row">
+        <span class="settings-label">Sentido de leitura</span>
+        <div class="segmented" role="group" aria-label="Sentido de leitura">
+          <button id="btn-dir-ltr" class="segmented-btn active" type="button" data-dir="ltr">Ocidental</button>
+          <button id="btn-dir-rtl" class="segmented-btn" type="button" data-dir="rtl">Oriental</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <label class="settings-label" for="toggle-flip3d">Animação 3D</label>
+        <input id="toggle-flip3d" class="switch-input" type="checkbox" checked />
+      </div>
+    </div>
 
     <div id="reader-stage" class="reader-stage">
       <div id="loading-indicator" class="loading-indicator" hidden>
@@ -65,6 +85,7 @@
 
       <button id="nav-prev" class="nav-zone nav-zone--prev" aria-label="Página anterior"></button>
       <button id="nav-next" class="nav-zone nav-zone--next" aria-label="Próxima página"></button>
+      <button id="zoom-badge" class="zoom-badge" hidden aria-label="Resetar zoom" title="Clique para resetar o zoom">1.0×</button>
     </div>
 
     <footer id="reader-bottombar" class="reader-bar reader-bar--bottom">
