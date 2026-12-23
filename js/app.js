@@ -265,7 +265,7 @@ async function openComic(id) {
     await Promise.race([
       state.pageFlip.render(),
       new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Tempo esgotado ao renderizar a página.')), 25000)
+        setTimeout(() => reject(new Error('Tempo esgotado ao renderizar a página.')), 40000)
       )
     ]);
 

@@ -46,9 +46,32 @@ async function ensurePdfJs() {
     loadScript(`https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VERSION}/pdf.min.js`),
     15000,
     'PDF.js'
-  ).then(() => {
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-      `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VERSION}/pdf.worker.min.js`;
+  ).then(async () => {
+    const workerUrl = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VERSION}/pdf.worker.min.js`;
+
+    // O PDF.js roda o parsing num Web Worker separado por padrão. Um Worker
+    // criado com script de outra origem (CDN) é bloqueado ou se comporta de
+    // forma inconsistente em vários navegadores/contextos (a promise de
+    // getDocument() pode nunca resolver nem rejeitar, sem erro no console —
+    // é um bug conhecido e reportado do próprio PDF.js). Para evitar essa
+    // instabilidade sem precisar hospedar o worker no mesmo domínio,
+    // buscamos o script do worker como texto e o envolvemos num Blob
+    // same-origin: isso contorna a restrição cross-origin do construtor
+    // Worker() mantendo o parsing fora da thread principal (sem travar a UI).
+    try {
+      const resp = await withTimeout(fetch(workerUrl), 15000, 'o worker do PDF.js');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const workerCode = await resp.text();
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+    } catch (err) {
+      // Fallback: desativa o worker dedicado e deixa o PDF.js processar na
+      // própria thread principal ("fake worker"). Mais lento, porém
+      // confiável — nunca fica preso esperando um worker que não chega.
+      console.warn('Worker do PDF.js indisponível via Blob, usando fallback sem worker:', err);
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+      window.pdfjsLib.disableWorker = true;
+    }
   }).catch((err) => {
     pdfjsLoaded = null; // permite retry numa próxima tentativa
     throw err;
@@ -121,9 +144,10 @@ class PdfParser {
 
   static async create(arrayBuffer) {
     await ensurePdfJs();
+    const useWorker = !!window.pdfjsLib.GlobalWorkerOptions.workerSrc;
     const pdfDoc = await withTimeout(
-      window.pdfjsLib.getDocument({ data: arrayBuffer }).promise,
-      20000,
+      window.pdfjsLib.getDocument({ data: arrayBuffer, disableWorker: !useWorker }).promise,
+      30000,
       'o PDF'
     );
     return new PdfParser(pdfDoc);
