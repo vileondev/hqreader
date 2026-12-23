@@ -15,6 +15,22 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+// ---------- Captura global de erros não tratados ----------
+// Sem isso, uma exceção dentro de uma Promise (ex.: falha ao carregar uma lib
+// de CDN) pode deixar a UI presa no spinner de loading sem nenhuma pista
+// visível para quem está usando o app (sobretudo em mobile, sem DevTools).
+window.addEventListener('unhandledrejection', (event) => {
+  console.error('Erro não tratado:', event.reason);
+  const loadingVisible = !document.getElementById('loading-indicator')?.hidden;
+  if (loadingVisible) {
+    document.getElementById('loading-indicator').hidden = true;
+  }
+  showToast(`Erro inesperado: ${event.reason?.message || event.reason}`, 6000);
+});
+window.addEventListener('error', (event) => {
+  console.error('Erro global:', event.error || event.message);
+});
+
 // ---------- Elementos ----------
 const el = {
   shelfView: document.getElementById('shelf-view'),

@@ -1,9 +1,20 @@
-// sw.js — Service Worker: Cache First para o App Shell.
+// sw.js — Service Worker do App Shell.
 // Importante: NÃO cacheia a si mesmo (o browser já trata sw.js com rede sempre
 // revalidada), e nunca intercepta chamadas cross-origin (CDNs de libs),
 // deixando a rede/HTTP cache nativo cuidar delas.
+//
+// Estratégia: Network First para HTML/CSS/JS do app shell (sempre tenta
+// buscar a versão mais nova; só usa o cache se a rede falhar), e Cache First
+// para os ícones estáticos. Isso evita o bug de "corrigi o código mas o app
+// continua rodando a versão antiga": com Cache First puro em todos os
+// arquivos, um usuário que já instalou o PWA nunca recebe atualizações de
+// JS, pois o SW considera que já tem tudo e nunca vai à rede.
+//
+// SEMPRE que este arquivo ou qualquer arquivo do APP_SHELL for alterado,
+// incremente CACHE_VERSION — isso dispara o 'activate' que limpa o cache
+// antigo e evita assets obsoletos presos no dispositivo do usuário.
 
-const CACHE_VERSION = 'hq-reader-shell-v1';
+const CACHE_VERSION = 'hq-reader-shell-v2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -18,9 +29,17 @@ const APP_SHELL = [
   './icons/icon-512.png'
 ];
 
+// Extensões sempre atualizadas via rede primeiro (código do app shell).
+const NETWORK_FIRST_RE = /\.(html|css|js|json)$/;
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_VERSION).then((cache) => cache.addAll(APP_SHELL))
+    caches.open(CACHE_VERSION).then((cache) =>
+      cache.addAll(APP_SHELL).catch((err) => {
+        // Não deixa uma falha pontual de precache impedir a instalação do SW.
+        console.warn('Precache parcial:', err);
+      })
+    )
   );
   self.skipWaiting();
 });
@@ -42,7 +61,7 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
 
   // Só tratamos GET e apenas same-origin: CDNs externas (PDF.js, JSZip, etc.)
-  // seguem direto para a rede/cache HTTP padrão do navegador.
+  // deixando a rede/HTTP cache nativo cuidar delas.
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
@@ -51,10 +70,13 @@ self.addEventListener('fetch', (event) => {
   // Nunca interceptar o próprio sw.js.
   if (url.pathname.endsWith('/sw.js')) return;
 
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request)
+  const isAppCode = NETWORK_FIRST_RE.test(url.pathname) || url.pathname.endsWith('/');
+
+  if (isAppCode) {
+    // Network First: tenta a rede (versão mais nova); cai para o cache só
+    // se estiver offline ou a rede falhar.
+    event.respondWith(
+      fetch(request)
         .then((response) => {
           if (response && response.status === 200) {
             const clone = response.clone();
@@ -62,7 +84,22 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => cached);
-    })
-  );
+        .catch(() => caches.match(request))
+    );
+  } else {
+    // Cache First para assets estáticos (ícones): raramente mudam, prioriza
+    // velocidade e uso offline.
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((response) => {
+          if (response && response.status === 200) {
+            const clone = response.clone();
+            caches.open(CACHE_VERSION).then((cache) => cache.put(request, clone));
+          }
+          return response;
+        });
+      })
+    );
+  }
 });
