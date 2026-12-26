@@ -1,4 +1,5 @@
-// fileParser.js — Abstração de parsing para PDF, CBZ/CBS (zip) e CBR (rar).
+// fileParser.js — Abstração de parsing para PDF e arquivos de HQ:
+// CBZ, CBS, CBR, CB7, CBT, ZIP, RAR, 7Z e TAR.
 // Cada parser expõe a mesma interface: { totalPages, getPage(index) -> {type,
 // src|canvas}, getCoverBlob(), destroy() }. Isso permite que app.js e
 // pageFlip.js trabalhem com qualquer formato de forma uniforme.
@@ -159,7 +160,42 @@ export function naturalSort(a, b) {
   return 0;
 }
 
-const IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|bmp)$/i;
+const IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|bmp|avif)$/i;
+const IGNORED_ENTRY_RE = /(?:^|\/)(?:__MACOSX\/|Thumbs\.db$|\.DS_Store$|\._[^/]+$)/i;
+
+function isValidImageEntry(path) {
+  return IMAGE_EXT_RE.test(path) && !IGNORED_ENTRY_RE.test(path);
+}
+
+function getFileExtension(name) {
+  const match = String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+  return match ? match[1] : '';
+}
+
+export function getDisplayFormat(fileName, fallbackType = '') {
+  const ext = getFileExtension(fileName);
+  const map = {
+    pdf: 'PDF',
+    cbz: 'CBZ',
+    cbr: 'CBR',
+    cbs: 'CBS',
+    cb7: 'CB7',
+    cbt: 'CBT',
+    cba: 'CBA',
+    zip: 'ZIP',
+    rar: 'RAR',
+    '7z': '7Z',
+    tar: 'TAR'
+  };
+  if (map[ext]) return map[ext];
+  if (fallbackType === 'pdf') return 'PDF';
+  if (fallbackType === 'zip') return 'CBZ';
+  if (fallbackType === 'rar' || fallbackType === 'archive') return 'CBR';
+  return 'HQ';
+}
+
+export const SUPPORTED_EXTENSIONS_RE = /\.(pdf|cbz|cbs|cbr|cb7|cbt|zip|rar|7z|tar)$/i;
+export const UNSUPPORTED_COMIC_RE = /\.(cba|ace)$/i;
 
 // ===================== PDF =====================
 
@@ -219,7 +255,7 @@ class PdfParser {
   }
 }
 
-// ===================== CBZ / CBS (ZIP) =====================
+// ===================== CBZ / CBS (ZIP via JSZip) =====================
 
 class ZipParser {
   constructor(zip, imageEntries) {
@@ -227,6 +263,7 @@ class ZipParser {
     this.imageEntries = imageEntries;
     this.totalPages = imageEntries.length;
     this._urlCache = new Map();
+    this._coverBlob = null;
   }
 
   static async create(arrayBuffer) {
@@ -234,7 +271,7 @@ class ZipParser {
     const zip = await window.JSZip.loadAsync(arrayBuffer);
     const entries = [];
     zip.forEach((relPath, entry) => {
-      if (!entry.dir && IMAGE_EXT_RE.test(relPath)) entries.push(relPath);
+      if (!entry.dir && isValidImageEntry(relPath)) entries.push(relPath);
     });
     entries.sort(naturalSort);
     if (entries.length === 0) {
@@ -243,29 +280,41 @@ class ZipParser {
     return new ZipParser(zip, entries);
   }
 
+  async _getBlob(index) {
+    const entryPath = this.imageEntries[index];
+    const entry = this.zip.file(entryPath);
+    if (!entry) {
+      throw new Error(`Não foi possível ler a página ${index + 1}.`);
+    }
+    const rawBlob = await entry.async('blob');
+    const mime = mimeTypeForImage(entryPath);
+    return rawBlob.type === mime ? rawBlob : new Blob([rawBlob], { type: mime });
+  }
+
   async getPage(index) {
     if (this._urlCache.has(index)) {
       return { type: 'image', src: this._urlCache.get(index) };
     }
-    const entry = this.zip.file(this.imageEntries[index]);
-    const blob = await entry.async('blob');
+    const blob = await this._getBlob(index);
     const url = URL.createObjectURL(blob);
     this._urlCache.set(index, url);
     return { type: 'image', src: url };
   }
 
   async getCoverBlob() {
-    const entry = this.zip.file(this.imageEntries[0]);
-    return entry.async('blob');
+    if (this._coverBlob) return this._coverBlob;
+    this._coverBlob = await this._getBlob(0);
+    return this._coverBlob;
   }
 
   destroy() {
     for (const url of this._urlCache.values()) URL.revokeObjectURL(url);
     this._urlCache.clear();
+    this._coverBlob = null;
   }
 }
 
-// ===================== CBR (RAR, via libarchive.js WASM) =====================
+// ===================== CBR / CBS / CB7 / CBT (via libarchive.js WASM) =====================
 
 function mimeTypeForImage(name) {
   const lower = String(name).toLowerCase();
@@ -274,10 +323,11 @@ function mimeTypeForImage(name) {
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
   if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.avif')) return 'image/avif';
   return 'application/octet-stream';
 }
 
-class RarParser {
+class LibarchiveParser {
   constructor(archive, imageEntries) {
     this.archive = archive;
     this.imageEntries = imageEntries; // [{ path, name, fileObj }]
@@ -291,26 +341,27 @@ class RarParser {
     const archive = await withTimeout(
       libarchiveArchive.open(new File([arrayBuffer], fileName)),
       30000,
-      'o arquivo .cbr'
+      `o arquivo ${getDisplayFormat(fileName)}`
     );
     try {
       const filesObj = await withTimeout(
         archive.getFilesArray(),
         30000,
-        'o índice do arquivo .cbr'
+        `o índice do arquivo ${getDisplayFormat(fileName)}`
       );
       const entries = filesObj
-        .map((f) => ({
-          path: `${f.path || ''}${f.file.name}`,
-          name: f.file.name,
-          fileObj: f.file
-        }))
-        .filter((f) => IMAGE_EXT_RE.test(f.name));
+        .map((f) => {
+          const baseName = f.file?.name || '';
+          const rawPath = f.path || '';
+          const fullPath = rawPath.endsWith(baseName) ? rawPath : `${rawPath}${baseName}`;
+          return { path: fullPath, name: baseName, fileObj: f.file };
+        })
+        .filter((f) => isValidImageEntry(f.path));
       entries.sort((a, b) => naturalSort(a.path, b.path));
       if (entries.length === 0) {
-        throw new Error('Nenhuma imagem encontrada no arquivo .cbr.');
+        throw new Error('Nenhuma imagem encontrada no arquivo comprimido.');
       }
-      return new RarParser(archive, entries);
+      return new LibarchiveParser(archive, entries);
     } catch (err) {
       archive.close?.();
       throw err;
@@ -324,7 +375,7 @@ class RarParser {
     const entry = this.imageEntries[index];
     const file = await entry.fileObj.extract();
     if (!file) {
-      throw new Error(`Não foi possível extrair a página ${index + 1} do arquivo .cbr.`);
+      throw new Error(`Não foi possível extrair a página ${index + 1}.`);
     }
     const mime = mimeTypeForImage(entry.name);
     const blob = file instanceof Blob
@@ -361,23 +412,69 @@ class RarParser {
 // ===================== Detecção de tipo + fachada pública =====================
 
 function detectType(file) {
-  const name = file.name.toLowerCase();
+  const name = (file?.name || '').toLowerCase();
   if (name.endsWith('.pdf')) return 'pdf';
   if (name.endsWith('.cbz') || name.endsWith('.cbs') || name.endsWith('.zip')) return 'zip';
-  if (name.endsWith('.cbr') || name.endsWith('.rar')) return 'rar';
+  if (name.endsWith('.cbr') || name.endsWith('.rar')) return 'archive';
+  if (name.endsWith('.cb7') || name.endsWith('.7z') || name.endsWith('.cbt') || name.endsWith('.tar')) return 'archive';
+  if (UNSUPPORTED_COMIC_RE.test(name)) return 'ace';
   return null;
 }
 
-/** Checa magic bytes para distinguir zip disfarçado de rar disfarçado. */
+/** Checa magic bytes para identificar o formato real independente da extensão. */
 async function sniffType(file) {
-  const buf = await file.slice(0, 8).arrayBuffer();
+  const buf = await file.slice(0, 512).arrayBuffer();
   const bytes = new Uint8Array(buf);
-  // ZIP: 50 4B 03 04 (ou 05/06, 07/08)
-  if (bytes[0] === 0x50 && bytes[1] === 0x4b) return 'zip';
-  // RAR: 52 61 72 21 1A 07 (v4: 00, v5: 01)
-  if (bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) return 'rar';
-  // PDF: 25 50 44 46
-  if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) return 'pdf';
+  if (bytes.length < 4) return null;
+
+  // ZIP: 50 4B 03 04 (ou 05 06 / 07 08)
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07)) {
+    return 'zip';
+  }
+  // RAR: 52 61 72 21 (v4 e v5)
+  if (bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) {
+    return 'archive';
+  }
+  // 7-Zip: 37 7A BC AF 27 1C
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x37 && bytes[1] === 0x7a && bytes[2] === 0xbc &&
+    bytes[3] === 0xaf && bytes[4] === 0x27 && bytes[5] === 0x1c
+  ) {
+    return 'archive';
+  }
+  // GZIP / TAR.GZ: 1F 8B
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) return 'archive';
+  // BZIP2: 42 5A 68
+  if (bytes[0] === 0x42 && bytes[1] === 0x5a && bytes[2] === 0x68) return 'archive';
+  // XZ: FD 37 7A 58 5A 00
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0xfd && bytes[1] === 0x37 && bytes[2] === 0x7a &&
+    bytes[3] === 0x58 && bytes[4] === 0x5a && bytes[5] === 0x00
+  ) {
+    return 'archive';
+  }
+  // TAR (POSIX ustar): bytes 257..261 === "ustar"
+  if (
+    bytes.length >= 262 &&
+    bytes[257] === 0x75 && bytes[258] === 0x73 && bytes[259] === 0x74 &&
+    bytes[260] === 0x61 && bytes[261] === 0x72
+  ) {
+    return 'archive';
+  }
+  // PDF: 25 50 44 46 (%PDF)
+  if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+    return 'pdf';
+  }
+  // ACE (.cba): "**ACE**" no offset 7..13
+  if (
+    bytes.length >= 14 &&
+    bytes[7] === 0x2a && bytes[8] === 0x2a && bytes[9] === 0x41 &&
+    bytes[10] === 0x43 && bytes[11] === 0x45 && bytes[12] === 0x2a && bytes[13] === 0x2a
+  ) {
+    return 'ace';
+  }
   return null;
 }
 
@@ -386,11 +483,18 @@ async function sniffType(file) {
  * carregamento via onProgress(percent).
  */
 export async function createParser(file, onProgress = () => {}) {
+  if (!file || file.size === 0) {
+    throw new Error('O arquivo selecionado está vazio.');
+  }
+
   let type = detectType(file);
   const sniffed = await sniffType(file).catch(() => null);
   if (sniffed && sniffed !== type) {
-    // Extensão não bate com o conteúdo real (ex.: .cbr que é na verdade um zip).
+    // Extensão não bate com o conteúdo real (ex.: .cbs/.cbr que é na verdade zip, 7z ou tar).
     type = sniffed;
+  }
+  if (type === 'ace') {
+    throw new Error('Arquivos .cba (ACE) não são suportados no navegador. Converta para .cbz, .cbr ou .cb7.');
   }
   if (!type) {
     throw new Error('Formato de arquivo não suportado.');
@@ -401,18 +505,30 @@ export async function createParser(file, onProgress = () => {}) {
   onProgress(70);
 
   let parser;
+  const format = getDisplayFormat(file.name, type);
   if (type === 'pdf') {
     parser = await PdfParser.create(arrayBuffer);
   } else if (type === 'zip') {
-    parser = await ZipParser.create(arrayBuffer);
-  } else if (type === 'rar') {
-    parser = await RarParser.create(arrayBuffer, file.name || 'archive.cbr');
+    try {
+      parser = await ZipParser.create(arrayBuffer);
+    } catch (zipErr) {
+      // Fallback para libarchive.js: lida com ZIPs com compressão alternativa
+      // (Deflate64, LZMA, BZip2) ou arquivos .cbs/.cbz com cabeçalho atípico.
+      const isNoImages = /nenhuma imagem/i.test(zipErr?.message || '');
+      if (isNoImages) throw zipErr;
+      console.warn('JSZip falhou, tentando fallback via libarchive.js:', zipErr);
+      parser = await LibarchiveParser.create(arrayBuffer, file.name || 'archive.cbz');
+      type = 'archive';
+    }
+  } else if (type === 'archive' || type === 'rar') {
+    parser = await LibarchiveParser.create(arrayBuffer, file.name || 'archive.cbr');
+    type = 'archive';
   } else {
     throw new Error('Formato de arquivo não suportado.');
   }
 
   onProgress(100);
-  return { parser, type };
+  return { parser, type, format };
 }
 
 function readFileWithProgress(file, onProgress) {

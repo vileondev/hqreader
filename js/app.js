@@ -1,10 +1,17 @@
-// app.js — Orquestrador: estado da aplicação, navegação entre estante/leitor,
-// atalhos de teclado, registro do Service Worker e ligação dos módulos.
+// app.js — Orquestrador: estante com pesquisa/filtros/organização por
+// editora/categoria/tipo, menu inferior glassmorphism, leitor com zoom/pan,
+// animação 3D interativa e camada LibraryRepository pronta para banco remoto.
 
-import { Storage, getStorageEstimate } from './storage.js?v=7';
-import { createParser } from './fileParser.js?v=7';
-import { PageFlip } from './pageFlip.js?v=7';
-import { detectRegions, applySpotlight } from './bubbleDetector.js?v=7';
+import { LibraryRepository } from './libraryRepository.js?v=8';
+import {
+  createParser,
+  SUPPORTED_EXTENSIONS_RE,
+  UNSUPPORTED_COMIC_RE,
+  getDisplayFormat
+} from './fileParser.js?v=8';
+import { fetchComicMetadata } from './metadataService.js?v=8';
+import { PageFlip } from './pageFlip.js?v=8';
+import { detectRegions, applySpotlight } from './bubbleDetector.js?v=8';
 
 // ---------- Registro do Service Worker ----------
 if ('serviceWorker' in navigator) {
@@ -18,15 +25,10 @@ if ('serviceWorker' in navigator) {
 }
 
 // ---------- Captura global de erros não tratados ----------
-// Sem isso, uma exceção dentro de uma Promise (ex.: falha ao carregar uma lib
-// de CDN) pode deixar a UI presa no spinner de loading sem nenhuma pista
-// visível para quem está usando o app (sobretudo em mobile, sem DevTools).
 window.addEventListener('unhandledrejection', (event) => {
   console.error('Erro não tratado:', event.reason);
-  const loadingVisible = !document.getElementById('loading-indicator')?.hidden;
-  if (loadingVisible) {
-    document.getElementById('loading-indicator').hidden = true;
-  }
+  const loadingEl = document.getElementById('loading-indicator');
+  if (loadingEl && !loadingEl.hidden) loadingEl.hidden = true;
   showToast(`Erro inesperado: ${event.reason?.message || event.reason}`, 6000);
 });
 window.addEventListener('error', (event) => {
@@ -35,15 +37,56 @@ window.addEventListener('error', (event) => {
 
 // ---------- Elementos ----------
 const el = {
+  // Estante
   shelfView: document.getElementById('shelf-view'),
-  readerView: document.getElementById('reader-view'),
+  shelfCount: document.getElementById('shelf-count'),
+  librarySourceLabel: document.getElementById('library-source-label'),
+  shelfSearch: document.getElementById('shelf-search'),
+  shelfSearchClear: document.getElementById('shelf-search-clear'),
+  filterKindChips: document.getElementById('filter-kind-chips'),
+  filterPublisher: document.getElementById('filter-publisher'),
+  filterCategory: document.getElementById('filter-category'),
+  filterGroup: document.getElementById('filter-group'),
   shelfGrid: document.getElementById('shelf-grid'),
+  shelfEmpty: document.getElementById('shelf-empty'),
+  shelfEmptyTitle: document.getElementById('shelf-empty-title'),
+  shelfEmptySub: document.getElementById('shelf-empty-sub'),
+
+  // Drag overlay & bottom menu / sheets
+  dragOverlay: document.getElementById('drag-overlay'),
+  sheetBackdrop: document.getElementById('sheet-backdrop'),
+  uploadSheet: document.getElementById('upload-sheet'),
+  btnOpenUpload: document.getElementById('btn-open-upload'),
+  btnCloseUpload: document.getElementById('btn-close-upload'),
+  btnFocusSearch: document.getElementById('btn-focus-search'),
   dropZone: document.getElementById('drop-zone'),
   fileInput: document.getElementById('file-input'),
+  storageLabel: document.getElementById('storage-label'),
+  storageUsage: document.getElementById('storage-usage'),
+  storageBarFill: document.getElementById('storage-bar-fill'),
+
+  // Sheet de detalhes / metadados
+  infoSheet: document.getElementById('comic-info-sheet'),
+  btnCloseInfo: document.getElementById('btn-close-info'),
+  infoForm: document.getElementById('comic-info-form'),
+  infoName: document.getElementById('info-name'),
+  infoKind: document.getElementById('info-kind'),
+  infoYear: document.getElementById('info-year'),
+  infoPublisher: document.getElementById('info-publisher'),
+  infoCategories: document.getElementById('info-categories'),
+  infoAuthor: document.getElementById('info-author'),
+  infoMetaSource: document.getElementById('info-meta-source'),
+  btnFetchMeta: document.getElementById('btn-fetch-meta'),
+  btnSaveInfo: document.getElementById('btn-save-info'),
+  btnDeleteComic: document.getElementById('btn-delete-comic'),
+
+  // Leitor
+  readerView: document.getElementById('reader-view'),
   loadingIndicator: document.getElementById('loading-indicator'),
   progressText: document.getElementById('progress-text'),
   flipContainer: document.getElementById('flip-container'),
   readerTitle: document.getElementById('reader-title'),
+  readerSubtitle: document.getElementById('reader-subtitle'),
   readerPageIndicator: document.getElementById('reader-page-indicator'),
   readerStage: document.getElementById('reader-stage'),
   btnBack: document.getElementById('btn-back'),
@@ -69,6 +112,17 @@ const el = {
 
 // ---------- Estado ----------
 const state = {
+  comics: [],
+  filters: {
+    query: '',
+    kind: '',
+    publisher: '',
+    category: '',
+    group: 'recent'
+  },
+  editingComicId: null,
+  deleteArmedId: null,
+  dragDepth: 0,
   currentParserWrapper: null, // { parser, type }
   pageFlip: null,
   currentComicId: null,
@@ -89,20 +143,260 @@ function isLandscapeDesktop() {
   return window.innerWidth >= 900 && window.innerWidth > window.innerHeight;
 }
 
+function normalizeSearchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 // ===================== TOAST =====================
-function showToast(msg, ms = 2500) {
+function showToast(msg, ms = 2800) {
   el.toast.textContent = msg;
   el.toast.hidden = false;
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => { el.toast.hidden = true; }, ms);
 }
 
-// ===================== ESTANTE =====================
-async function renderShelf() {
-  const comics = await Storage.getAllComics();
+// ===================== SHEETS (UPLOAD & DETALHES) =====================
+function closeAllSheets() {
+  el.uploadSheet.hidden = true;
+  el.infoSheet.hidden = true;
+  el.sheetBackdrop.hidden = true;
+  el.btnOpenUpload.setAttribute('aria-expanded', 'false');
+  state.editingComicId = null;
+  state.deleteArmedId = null;
+  el.btnDeleteComic.textContent = 'Remover da estante';
+}
+
+function openUploadSheet() {
+  el.infoSheet.hidden = true;
+  el.uploadSheet.hidden = false;
+  el.sheetBackdrop.hidden = false;
+  el.btnOpenUpload.setAttribute('aria-expanded', 'true');
+  refreshStorageInfo();
+}
+
+function openInfoSheet(comic) {
+  el.uploadSheet.hidden = true;
+  el.infoSheet.hidden = false;
+  el.sheetBackdrop.hidden = false;
+  el.btnOpenUpload.setAttribute('aria-expanded', 'false');
+
+  state.editingComicId = comic.id;
+  state.deleteArmedId = null;
+  el.infoName.value = comic.name || '';
+  el.infoKind.value = comic.kind || '';
+  el.infoYear.value = comic.year || '';
+  el.infoPublisher.value = comic.publisher || '';
+  el.infoCategories.value = (comic.categories || []).join(', ');
+  el.infoAuthor.value = comic.author || '';
+  el.btnDeleteComic.textContent = 'Remover da estante';
+
+  const sourceLabels = {
+    anilist: 'Fonte: AniList',
+    jikan: 'Fonte: MyAnimeList (Jikan)',
+    openlibrary: 'Fonte: Open Library',
+    manual: 'Editado manualmente'
+  };
+  el.infoMetaSource.textContent = comic.metadataSource ? (sourceLabels[comic.metadataSource] || '') : '';
+}
+
+async function refreshStorageInfo() {
+  el.storageLabel.textContent = LibraryRepository.getLabel();
+  el.librarySourceLabel.textContent = LibraryRepository.getMode() === 'remote' ? 'Nuvem' : 'Local';
+
+  const estimate = await LibraryRepository.getEstimate();
+  if (!estimate || !estimate.quota) {
+    el.storageUsage.textContent = 'Pronto para banco remoto';
+    el.storageBarFill.style.width = '0%';
+    return;
+  }
+  const pct = Math.min(100, Math.round((estimate.usage / estimate.quota) * 100));
+  el.storageUsage.textContent = `${formatBytes(estimate.usage)} / ${formatBytes(estimate.quota)}`;
+  el.storageBarFill.style.width = `${pct}%`;
+}
+
+// ===================== ESTANTE, PESQUISA E FILTROS =====================
+async function refreshLibrary() {
+  state.comics = await LibraryRepository.listComics();
+  populateFilterControls();
+  renderShelfView();
+}
+
+function populateFilterControls() {
+  const publishers = new Set();
+  const categories = new Set();
+  const kinds = new Set();
+
+  for (const comic of state.comics) {
+    if (comic.publisher) publishers.add(comic.publisher);
+    if (comic.kind) kinds.add(comic.kind);
+    for (const cat of comic.categories || []) categories.add(cat);
+  }
+
+  // Atualiza selects preservando seleção ativa quando possível.
+  const fillSelect = (selectEl, placeholder, values, currentVal) => {
+    const sorted = [...values].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    selectEl.innerHTML = '';
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = placeholder;
+    selectEl.appendChild(def);
+    for (const val of sorted) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = val;
+      selectEl.appendChild(opt);
+    }
+    selectEl.value = values.has(currentVal) ? currentVal : '';
+    return selectEl.value;
+  };
+
+  state.filters.publisher = fillSelect(el.filterPublisher, 'Editora', publishers, state.filters.publisher);
+  state.filters.category = fillSelect(el.filterCategory, 'Categoria', categories, state.filters.category);
+
+  // Chips dinâmicos de tipo (mostra Manhwa/Manhua automaticamente se houver na estante).
+  const chipKinds = [
+    { value: '', label: 'Todos' },
+    { value: 'HQ', label: 'HQs' },
+    { value: 'Mangá', label: 'Mangás' }
+  ];
+  if (kinds.has('Manhwa')) chipKinds.push({ value: 'Manhwa', label: 'Manhwas' });
+  if (kinds.has('Manhua')) chipKinds.push({ value: 'Manhua', label: 'Manhuas' });
+
+  el.filterKindChips.innerHTML = '';
+  for (const item of chipKinds) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `chip${state.filters.kind === item.value ? ' active' : ''}`;
+    btn.dataset.kind = item.value;
+    btn.textContent = item.label;
+    btn.addEventListener('click', () => {
+      state.filters.kind = item.value;
+      el.filterKindChips.querySelectorAll('.chip').forEach((c) => {
+        c.classList.toggle('active', c.dataset.kind === item.value);
+      });
+      renderShelfView();
+    });
+    el.filterKindChips.appendChild(btn);
+  }
+}
+
+function getFilteredComics() {
+  const q = normalizeSearchText(state.filters.query.trim());
+  const { kind, publisher, category } = state.filters;
+
+  return state.comics.filter((comic) => {
+    if (kind && comic.kind !== kind) return false;
+    if (publisher && comic.publisher !== publisher) return false;
+    if (category && !(comic.categories || []).includes(category)) return false;
+    if (q) {
+      const haystack = normalizeSearchText([
+        comic.name,
+        comic.publisher,
+        comic.author,
+        comic.kind,
+        comic.format,
+        ...(comic.categories || [])
+      ].filter(Boolean).join(' '));
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderShelfView() {
+  const total = state.comics.length;
+  const filtered = getFilteredComics();
+  const hasFilters = !!(
+    state.filters.query.trim() ||
+    state.filters.kind ||
+    state.filters.publisher ||
+    state.filters.category
+  );
+
+  el.shelfCount.textContent = hasFilters
+    ? `${filtered.length} de ${total} ${total === 1 ? 'HQ' : 'HQs'}`
+    : `${total} ${total === 1 ? 'HQ' : 'HQs'}`;
+
   el.shelfGrid.innerHTML = '';
-  for (const comic of comics) {
-    el.shelfGrid.appendChild(buildShelfItem(comic));
+
+  if (filtered.length === 0) {
+    el.shelfEmpty.hidden = false;
+    if (total === 0) {
+      el.shelfEmptyTitle.textContent = 'Sua estante está vazia.';
+      el.shelfEmptySub.textContent = 'Toque em “Adicionar HQ” no menu inferior para importar PDF, CBZ, CBR, CBS, CB7 ou CBT.';
+    } else {
+      el.shelfEmptyTitle.textContent = 'Nenhum resultado encontrado.';
+      el.shelfEmptySub.textContent = 'Tente outro termo de pesquisa ou limpe os filtros.';
+    }
+    return;
+  }
+
+  el.shelfEmpty.hidden = true;
+  const group = state.filters.group;
+
+  if (group === 'recent') {
+    const list = [...filtered].sort((a, b) => (b.updatedAt || b.addedAt || 0) - (a.updatedAt || a.addedAt || 0));
+    for (const comic of list) el.shelfGrid.appendChild(buildShelfItem(comic));
+    return;
+  }
+
+  if (group === 'alpha') {
+    const list = [...filtered].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    for (const comic of list) el.shelfGrid.appendChild(buildShelfItem(comic));
+    return;
+  }
+
+  // Agrupamentos por seção: editora, categoria ou tipo.
+  const buckets = new Map();
+  const pushBucket = (key, comic) => {
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(comic);
+  };
+
+  for (const comic of filtered) {
+    if (group === 'publisher') {
+      pushBucket(comic.publisher || 'Sem editora', comic);
+    } else if (group === 'kind') {
+      pushBucket(comic.kind || 'Não classificado', comic);
+    } else if (group === 'category') {
+      const cats = comic.categories || [];
+      if (cats.length === 0) pushBucket('Sem categoria', comic);
+      else for (const c of cats) pushBucket(c, comic);
+    }
+  }
+
+  const fallbackLabels = new Set(['Sem editora', 'Sem categoria', 'Não classificado']);
+  const keys = [...buckets.keys()].sort((a, b) => {
+    const aFb = fallbackLabels.has(a);
+    const bFb = fallbackLabels.has(b);
+    if (aFb !== bFb) return aFb ? 1 : -1;
+    return a.localeCompare(b, 'pt-BR');
+  });
+
+  for (const key of keys) {
+    const items = buckets.get(key).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    const header = document.createElement('div');
+    header.className = 'shelf-section-header';
+    const title = document.createElement('span');
+    title.className = 'shelf-section-title';
+    title.textContent = key;
+    const count = document.createElement('span');
+    count.className = 'shelf-section-count';
+    count.textContent = `${items.length}`;
+    header.append(title, count);
+    el.shelfGrid.appendChild(header);
+
+    for (const comic of items) el.shelfGrid.appendChild(buildShelfItem(comic));
   }
 }
 
@@ -113,12 +407,36 @@ function buildShelfItem(comic) {
   const cover = document.createElement('div');
   cover.className = 'shelf-item-cover';
 
-  if (comic.coverBlob) {
+  if (comic.coverUrl) {
+    const img = document.createElement('img');
+    img.src = comic.coverUrl;
+    img.loading = 'lazy';
+    img.alt = comic.name;
+    cover.appendChild(img);
+  } else if (comic.coverBlob) {
     const img = document.createElement('img');
     img.src = URL.createObjectURL(comic.coverBlob);
     img.onload = () => URL.revokeObjectURL(img.src);
+    img.alt = comic.name;
     cover.appendChild(img);
   }
+
+  const badge = document.createElement('span');
+  badge.className = 'shelf-item-badge';
+  badge.textContent = comic.format || getDisplayFormat(comic.fileBlob?.name, comic.type);
+  cover.appendChild(badge);
+
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'shelf-item-more';
+  more.textContent = '⋯';
+  more.setAttribute('aria-label', `Detalhes de ${comic.name}`);
+  more.title = 'Detalhes e organização';
+  more.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openInfoSheet(comic);
+  });
+  cover.appendChild(more);
 
   const progress = document.createElement('div');
   progress.className = 'shelf-item-progress';
@@ -129,76 +447,218 @@ function buildShelfItem(comic) {
   progress.appendChild(fill);
   cover.appendChild(progress);
 
-  const del = document.createElement('button');
-  del.className = 'shelf-item-delete';
-  del.textContent = '×';
-  del.setAttribute('aria-label', 'Remover HQ');
-  del.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    await Storage.deleteComic(comic.id);
-    await renderShelf();
-  });
-  cover.appendChild(del);
+  const metaWrap = document.createElement('div');
+  metaWrap.className = 'shelf-item-meta';
 
   const name = document.createElement('div');
   name.className = 'shelf-item-name';
   name.textContent = comic.name;
 
-  item.appendChild(cover);
-  item.appendChild(name);
+  const subParts = [];
+  if (comic.publisher) subParts.push(comic.publisher);
+  else if (comic.kind) subParts.push(comic.kind);
+  else if (comic.categories?.[0]) subParts.push(comic.categories[0]);
+  if (comic.totalPages) {
+    subParts.push(pct >= 100 ? 'Concluído' : `${(comic.lastPage || 0) + 1}/${comic.totalPages}`);
+  }
+  const sub = document.createElement('div');
+  sub.className = 'shelf-item-sub';
+  sub.textContent = subParts.join(' · ') || 'Toque para ler';
+
+  metaWrap.append(name, sub);
+  item.append(cover, metaWrap);
   item.addEventListener('click', () => openComic(comic.id));
   return item;
 }
 
-// ===================== UPLOAD =====================
-function setupUpload() {
-  el.fileInput.addEventListener('change', (e) => {
-    handleFiles(Array.from(e.target.files || []));
-    el.fileInput.value = '';
+// ===================== SETUP ESTANTE / UPLOAD / DETALHES =====================
+function setupShelfControls() {
+  // Pesquisa
+  el.shelfSearch.addEventListener('input', () => {
+    state.filters.query = el.shelfSearch.value;
+    el.shelfSearchClear.hidden = !el.shelfSearch.value;
+    renderShelfView();
+  });
+  el.shelfSearchClear.addEventListener('click', () => {
+    el.shelfSearch.value = '';
+    state.filters.query = '';
+    el.shelfSearchClear.hidden = true;
+    renderShelfView();
+    el.shelfSearch.focus();
   });
 
+  // Filtros
+  el.filterPublisher.addEventListener('change', () => {
+    state.filters.publisher = el.filterPublisher.value;
+    renderShelfView();
+  });
+  el.filterCategory.addEventListener('change', () => {
+    state.filters.category = el.filterCategory.value;
+    renderShelfView();
+  });
+  el.filterGroup.addEventListener('change', () => {
+    state.filters.group = el.filterGroup.value;
+    renderShelfView();
+  });
+
+  // Bottom menu glassmorphism
+  el.btnOpenUpload.addEventListener('click', () => {
+    if (el.uploadSheet.hidden) openUploadSheet();
+    else closeAllSheets();
+  });
+  el.btnCloseUpload.addEventListener('click', closeAllSheets);
+  el.btnCloseInfo.addEventListener('click', closeAllSheets);
+  el.sheetBackdrop.addEventListener('click', closeAllSheets);
+  el.btnFocusSearch.addEventListener('click', () => {
+    closeAllSheets();
+    el.shelfView.scrollTo({ top: 0, behavior: 'smooth' });
+    el.shelfSearch.focus();
+  });
+
+  // Input de arquivo
+  el.fileInput.addEventListener('change', (e) => {
+    const files = Array.from(e.target.files || []);
+    el.fileInput.value = '';
+    if (files.length) {
+      closeAllSheets();
+      handleFiles(files);
+    }
+  });
+
+  // Drag & drop dentro da sheet
   ['dragenter', 'dragover'].forEach((evt) => {
     el.dropZone.addEventListener(evt, (e) => {
       e.preventDefault();
+      e.stopPropagation();
       el.dropZone.classList.add('drag-over');
     });
   });
   ['dragleave', 'drop'].forEach((evt) => {
     el.dropZone.addEventListener(evt, (e) => {
       e.preventDefault();
+      e.stopPropagation();
       el.dropZone.classList.remove('drag-over');
     });
   });
   el.dropZone.addEventListener('drop', (e) => {
     const files = Array.from(e.dataTransfer?.files || []);
-    handleFiles(files);
+    if (files.length) {
+      closeAllSheets();
+      handleFiles(files);
+    }
   });
 
-  // Permite soltar em qualquer lugar da estante, não só na drop-zone.
-  el.shelfView.addEventListener('dragover', (e) => e.preventDefault());
+  // Drag & drop em qualquer lugar da estante com overlay glassmorphism
+  el.shelfView.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    state.dragDepth++;
+    el.dragOverlay.hidden = false;
+  });
+  el.shelfView.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+  });
+  el.shelfView.addEventListener('dragleave', () => {
+    state.dragDepth = Math.max(0, state.dragDepth - 1);
+    if (state.dragDepth === 0) el.dragOverlay.hidden = true;
+  });
   el.shelfView.addEventListener('drop', (e) => {
     e.preventDefault();
+    state.dragDepth = 0;
+    el.dragOverlay.hidden = true;
     const files = Array.from(e.dataTransfer?.files || []);
-    if (files.length) handleFiles(files);
+    if (files.length) {
+      closeAllSheets();
+      handleFiles(files);
+    }
+  });
+
+  // Formulário de detalhes / organização
+  el.infoForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = state.editingComicId;
+    if (!id) return;
+    const categories = el.infoCategories.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const yearVal = parseInt(el.infoYear.value, 10);
+
+    await LibraryRepository.updateMetadata(id, {
+      name: el.infoName.value.trim() || 'Sem título',
+      kind: el.infoKind.value || null,
+      year: Number.isFinite(yearVal) ? yearVal : null,
+      publisher: el.infoPublisher.value.trim() || null,
+      categories,
+      author: el.infoAuthor.value.trim() || null,
+      metadataSource: 'manual'
+    });
+    showToast('Detalhes atualizados.');
+    closeAllSheets();
+    await refreshLibrary();
+  });
+
+  el.btnFetchMeta.addEventListener('click', async () => {
+    const queryTitle = el.infoName.value.trim();
+    if (!queryTitle) return;
+    el.btnFetchMeta.disabled = true;
+    el.btnFetchMeta.textContent = 'Buscando…';
+    try {
+      const meta = await fetchComicMetadata(queryTitle);
+      if (!meta) {
+        showToast('Nenhum metadado encontrado para este título.');
+        return;
+      }
+      if (meta.kind) el.infoKind.value = meta.kind;
+      if (meta.year) el.infoYear.value = String(meta.year);
+      if (meta.publisher) el.infoPublisher.value = meta.publisher;
+      if (meta.categories?.length) el.infoCategories.value = meta.categories.join(', ');
+      if (meta.author) el.infoAuthor.value = meta.author;
+      el.infoMetaSource.textContent = `Encontrado em: ${meta.metadataSource}`;
+      showToast('Metadados preenchidos! Toque em Salvar.');
+    } catch {
+      showToast('Erro ao consultar APIs de metadados.');
+    } finally {
+      el.btnFetchMeta.disabled = false;
+      el.btnFetchMeta.textContent = 'Buscar via API';
+    }
+  });
+
+  el.btnDeleteComic.addEventListener('click', async () => {
+    const id = state.editingComicId;
+    if (!id) return;
+    if (state.deleteArmedId !== id) {
+      state.deleteArmedId = id;
+      el.btnDeleteComic.textContent = 'Confirmar remoção';
+      return;
+    }
+    await LibraryRepository.deleteComic(id);
+    closeAllSheets();
+    await refreshLibrary();
+    showToast('HQ removida da estante.');
   });
 }
 
 async function handleFiles(files) {
-  const valid = files.filter((f) => /\.(pdf|cbz|cbs|cbr|zip|rar)$/i.test(f.name));
+  const hasUnsupported = files.some((f) => UNSUPPORTED_COMIC_RE.test(f.name));
+  const valid = files.filter((f) => SUPPORTED_EXTENSIONS_RE.test(f.name));
   if (valid.length === 0) {
-    showToast('Nenhum arquivo suportado (.pdf, .cbz, .cbs, .cbr).');
+    if (hasUnsupported) {
+      showToast('Arquivos .cba (ACE) não são suportados. Converta para .cbz, .cbr ou .cb7.', 5000);
+    } else {
+      showToast('Nenhum arquivo suportado (.pdf, .cbz, .cbs, .cbr, .cb7, .cbt).');
+    }
     return;
   }
   for (const file of valid) {
     await importFile(file);
   }
-  await renderShelf();
+  await refreshLibrary();
 }
 
 async function importFile(file) {
-  // Checagem preventiva de espaço: evita processar o arquivo inteiro (parse
-  // pesado de CBZ/CBR/PDF) só para descobrir no final que não cabe no disco.
-  const estimate = await getStorageEstimate();
+  const estimate = await LibraryRepository.getEstimate();
   if (estimate && estimate.available < file.size * 1.15) {
     showToast(
       `Espaço insuficiente para "${file.name}" (${formatBytes(file.size)}). ` +
@@ -214,19 +674,38 @@ async function importFile(file) {
     const created = await createParser(file);
     parser = created.parser;
     const type = created.type;
+    const format = created.format || getDisplayFormat(file.name, type);
     const coverBlob = await parser.getCoverBlob();
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const cleanName = file.name.replace(/\.[^.]+$/, '');
 
-    await Storage.saveComic({
+    // Busca metadados em paralelo sem bloquear erro de importação se offline.
+    const meta = await fetchComicMetadata(cleanName).catch(() => null);
+
+    await LibraryRepository.saveComic({
       id,
-      name: file.name.replace(/\.[^.]+$/, ''),
+      name: cleanName,
       type,
+      format,
+      source: LibraryRepository.getMode() === 'remote' ? 'remote' : 'local',
       fileBlob: file,
       coverBlob,
+      fileSize: file.size,
       totalPages: parser.totalPages,
       lastPage: 0,
+      kind: meta?.kind || null,
+      publisher: meta?.publisher || null,
+      categories: meta?.categories || [],
+      author: meta?.author || null,
+      year: meta?.year || null,
+      metadataSource: meta?.metadataSource || null,
       addedAt: Date.now()
     });
+
+    if (meta) {
+      const label = [meta.kind, meta.publisher].filter(Boolean).join(' · ');
+      showToast(`Adicionado${label ? ` (${label})` : ''}: ${cleanName}`);
+    }
   } catch (err) {
     console.error(err);
     showToast(`Erro ao importar ${file.name}: ${err.message || 'formato inválido'}`, 5000);
@@ -235,24 +714,22 @@ async function importFile(file) {
   }
 }
 
-function formatBytes(bytes) {
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 // ===================== LEITOR =====================
 async function openComic(id) {
-  const comic = await Storage.getComic(id);
+  const comic = await LibraryRepository.getComic(id);
   if (!comic) return;
 
+  closeAllSheets();
   switchView('reader');
   state.currentComicId = id;
   el.readerTitle.textContent = comic.name;
+  el.readerSubtitle.textContent = [comic.kind, comic.publisher].filter(Boolean).join(' · ');
   el.loadingIndicator.hidden = false;
   el.progressText.textContent = 'Carregando… 0%';
 
   try {
-    const { parser, type } = await createParser(comic.fileBlob, (pct) => {
+    const fileObj = await LibraryRepository.resolveComicFile(comic);
+    const { parser, type } = await createParser(fileObj, (pct) => {
       el.progressText.textContent = `Carregando… ${Math.round(pct)}%`;
     });
 
@@ -262,9 +739,9 @@ async function openComic(id) {
       throw new Error('Arquivo não contém páginas legíveis.');
     }
 
-    const doublePageDefault = await Storage.getPref('doublePage', isLandscapeDesktop());
-    const readingDirection = await Storage.getPref('readingDirection', 'ltr');
-    const flip3D = await Storage.getPref('pageFlip3D', true);
+    const doublePageDefault = await LibraryRepository.getPref('doublePage', isLandscapeDesktop());
+    const readingDirection = await LibraryRepository.getPref('readingDirection', 'ltr');
+    const flip3D = await LibraryRepository.getPref('pageFlip3D', true);
     state.readingDirection = readingDirection === 'rtl' ? 'rtl' : 'ltr';
     state.flip3D = flip3D !== false;
 
@@ -282,13 +759,10 @@ async function openComic(id) {
     applyReadingDirectionUI(state.readingDirection);
     applyFlip3DUI(state.flip3D);
 
-    // Timeout de segurança: a 1ª renderização de página pode travar (ex.:
-    // worker do PDF.js engasgado) sem lançar exceção. Depois de 40s sem
-    // concluir, mostramos erro em vez de deixar o spinner preso para sempre.
     let renderTimeoutId = null;
     try {
       await Promise.race([
-        state.pageFlip.render(),
+        state.pageFlip.render({ animate: false }),
         new Promise((_, reject) => {
           renderTimeoutId = setTimeout(
             () => reject(new Error('Tempo esgotado ao renderizar a página.')),
@@ -315,7 +789,7 @@ function onPageChange(currentPage, totalPages) {
   el.readerPageIndicator.textContent = `${currentPage + 1} / ${totalPages}`;
   el.pageSlider.value = String(currentPage + 1);
   if (state.currentComicId) {
-    Storage.updateLastPage(state.currentComicId, currentPage);
+    LibraryRepository.updateProgress(state.currentComicId, currentPage);
   }
   if (state.focusMode) {
     exitFocusMode(false);
@@ -328,7 +802,7 @@ function switchView(view) {
   el.readerView.classList.toggle('active', view === 'reader');
   if (view === 'shelf') {
     closeComic();
-    renderShelf();
+    refreshLibrary();
   }
 }
 
@@ -378,14 +852,14 @@ async function setReadingDirection(dir) {
   state.readingDirection = normalized;
   applyReadingDirectionUI(normalized);
   state.pageFlip?.setReadingDirection(normalized);
-  await Storage.setPref('readingDirection', normalized);
+  await LibraryRepository.setPref('readingDirection', normalized);
 }
 
 async function setFlip3D(enabled) {
   state.flip3D = !!enabled;
   applyFlip3DUI(state.flip3D);
   state.pageFlip?.setEnable3D(state.flip3D);
-  await Storage.setPref('pageFlip3D', state.flip3D);
+  await LibraryRepository.setPref('pageFlip3D', state.flip3D);
 }
 
 function goForwardOrFocus() {
@@ -446,7 +920,7 @@ async function toggleDoublePage(isDouble) {
   if (!state.pageFlip) return;
   state.pageFlip.setDoublePage(isDouble);
   setDoubleButtonState(isDouble);
-  await Storage.setPref('doublePage', isDouble);
+  await LibraryRepository.setPref('doublePage', isDouble);
 }
 
 function toggleFullscreen() {
@@ -507,17 +981,16 @@ function advanceFocus() {
   }
 }
 
-function exitFocusMode(resetButton) {
+function exitFocusMode() {
   state.focusMode = false;
   state.focusRegions = [];
   state.focusIndex = -1;
   el.spotlightOverlay.hidden = true;
   el.spotlightOverlay.style.clipPath = '';
-  if (resetButton) el.btnFocus.classList.remove('active');
-  else el.btnFocus.classList.remove('active');
+  el.btnFocus.classList.remove('active');
 }
 
-// ---------- Zoom, Pan e Swipe no palco do leitor ----------
+// ---------- Zoom, Pan e Swipe (com preview 3D) ----------
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -611,14 +1084,13 @@ function touchMidpoint(a, b) {
 }
 
 function setupStageGestures() {
-  // Garante que a lupa antiga permaneça sempre escondida.
   if (el.magnifier) el.magnifier.style.display = 'none';
 
-  // --- Touch: swipe (1 dedo sem zoom), pan (1 dedo com zoom) e pinch (2 dedos) ---
   let single = null;
   let pinch = null;
 
   const beginPinch = (t0, t1) => {
+    state.pageFlip?.clearDragPreview(false);
     const rect = el.readerStage.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -685,6 +1157,9 @@ function setupStageGestures() {
         state.zoom.ty = single.startTy + dy;
         clampZoom();
         applyZoom(false);
+      } else if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+        // Preview 3D sutil acompanhando o dedo durante o swipe horizontal.
+        state.pageFlip?.setDragPreview(dx, el.readerStage.clientWidth);
       }
     }
   }, { passive: false });
@@ -735,15 +1210,18 @@ function setupStageGestures() {
       } else {
         goBackward();
       }
+    } else if (wasMoved) {
+      state.pageFlip?.clearDragPreview(true);
     }
   };
   el.readerStage.addEventListener('touchend', onTouchEnd, { passive: true });
   el.readerStage.addEventListener('touchcancel', () => {
     pinch = null;
     single = null;
+    state.pageFlip?.clearDragPreview(true);
   }, { passive: true });
 
-  // --- Mouse / Trackpad: zoom com scroll/pinch e arraste quando com zoom ---
+  // Mouse / Trackpad: zoom com scroll/pinch e arraste quando com zoom
   el.readerStage.addEventListener('wheel', (e) => {
     if (!el.readerView.classList.contains('active')) return;
     if (e.target.closest('.reader-bar') || e.target.closest('.loading-indicator')) return;
@@ -785,7 +1263,7 @@ function setupStageGestures() {
     el.readerStage.classList.remove('is-dragging');
   });
 
-  // --- Clique/toque no centro: 1 toque alterna menu, 2 toques alterna zoom ---
+  // Clique/toque no centro: 1 toque alterna menu, 2 toques alterna zoom
   el.readerStage.addEventListener('click', (e) => {
     if (Date.now() < state.suppressClickUntil) return;
     if (
@@ -825,6 +1303,10 @@ function setupStageGestures() {
 // ===================== ATALHOS DE TECLADO =====================
 function setupKeyboardShortcuts() {
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !el.readerView.classList.contains('active')) {
+      closeAllSheets();
+      return;
+    }
     if (!el.readerView.classList.contains('active')) return;
 
     switch (e.key) {
@@ -863,7 +1345,7 @@ function setupKeyboardShortcuts() {
         toggleDoublePage(!state.pageFlip?.doublePage);
         break;
       case 'Escape':
-        if (state.focusMode) exitFocusMode(true);
+        if (state.focusMode) exitFocusMode();
         else if (state.zoom.scale > 1.01) resetZoom(true);
         else setBarsVisible(false);
         break;
@@ -873,10 +1355,11 @@ function setupKeyboardShortcuts() {
 
 // ===================== INIT =====================
 function init() {
-  setupUpload();
+  setupShelfControls();
   setupReaderControls();
   setupKeyboardShortcuts();
-  renderShelf();
+  refreshStorageInfo();
+  refreshLibrary();
 }
 
 init();

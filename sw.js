@@ -14,7 +14,7 @@
 // incremente CACHE_VERSION — isso dispara o 'activate' que limpa o cache
 // antigo e evita assets obsoletos presos no dispositivo do usuário.
 
-const CACHE_VERSION = 'hq-reader-shell-v7';
+const CACHE_VERSION = 'hq-reader-shell-v8';
 const APP_SHELL = [
   './',
   './index.html',
@@ -25,6 +25,8 @@ const APP_SHELL = [
   './js/pageFlip.js',
   './js/bubbleDetector.js',
   './js/storage.js',
+  './js/libraryRepository.js',
+  './js/metadataService.js',
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
