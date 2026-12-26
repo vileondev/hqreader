@@ -9,7 +9,7 @@
 <link rel="manifest" href="manifest.json" />
 <link rel="icon" href="icons/icon-192.png" />
 <link rel="apple-touch-icon" href="icons/icon-192.png" />
-<link rel="stylesheet" href="styles.css?v=8" />
+<link rel="stylesheet" href="styles.css?v=9" />
 </head>
 <body>
 
@@ -20,9 +20,14 @@
         <h1>Minha Estante</h1>
         <span id="shelf-count" class="shelf-count">0 HQs</span>
       </div>
-      <div id="library-source-badge" class="source-pill" title="Origem da biblioteca">
-        <span class="source-dot"></span>
-        <span id="library-source-label">Local</span>
+      <div class="shelf-header-actions">
+        <button id="btn-sync-meta" class="source-pill source-pill--btn" type="button" title="Buscar editoras, categorias e tipo via API" hidden>
+          <span>↻ Identificar</span>
+        </button>
+        <div id="library-source-badge" class="source-pill" title="Origem da biblioteca">
+          <span class="source-dot"></span>
+          <span id="library-source-label">Local</span>
+        </div>
       </div>
     </header>
 
@@ -39,8 +44,8 @@
       <div class="filter-row">
         <div id="filter-kind-chips" class="chip-group" role="group" aria-label="Filtrar por tipo">
           <button class="chip active" type="button" data-kind="">Todos</button>
-          <button class="chip" type="button" data-kind="HQ">HQs</button>
-          <button class="chip" type="button" data-kind="Mangá">Mangás</button>
+          <button class="chip" type="button" data-kind="hq">HQs</button>
+          <button class="chip" type="button" data-kind="manga">Mangás</button>
         </div>
 
         <div class="filter-selects">
@@ -272,6 +277,6 @@
 
   <div id="toast" class="toast glass-surface" hidden></div>
 
-  <script type="module" src="js/app.js?v=8"></script>
+  <script type="module" src="js/app.js?v=9"></script>
 </body>
 </html>

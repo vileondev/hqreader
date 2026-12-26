@@ -2,16 +2,16 @@
 // editora/categoria/tipo, menu inferior glassmorphism, leitor com zoom/pan,
 // animação 3D interativa e camada LibraryRepository pronta para banco remoto.
 
-import { LibraryRepository } from './libraryRepository.js?v=8';
+import { LibraryRepository } from './libraryRepository.js?v=9';
 import {
   createParser,
   SUPPORTED_EXTENSIONS_RE,
   UNSUPPORTED_COMIC_RE,
   getDisplayFormat
-} from './fileParser.js?v=8';
-import { fetchComicMetadata } from './metadataService.js?v=8';
-import { PageFlip } from './pageFlip.js?v=8';
-import { detectRegions, applySpotlight } from './bubbleDetector.js?v=8';
+} from './fileParser.js?v=9';
+import { fetchComicMetadata } from './metadataService.js?v=9';
+import { PageFlip } from './pageFlip.js?v=9';
+import { detectRegions, applySpotlight } from './bubbleDetector.js?v=9';
 
 // ---------- Registro do Service Worker ----------
 if ('serviceWorker' in navigator) {
@@ -40,6 +40,7 @@ const el = {
   // Estante
   shelfView: document.getElementById('shelf-view'),
   shelfCount: document.getElementById('shelf-count'),
+  btnSyncMeta: document.getElementById('btn-sync-meta'),
   librarySourceLabel: document.getElementById('library-source-label'),
   shelfSearch: document.getElementById('shelf-search'),
   shelfSearchClear: document.getElementById('shelf-search-clear'),
@@ -224,53 +225,151 @@ async function refreshStorageInfo() {
   el.storageBarFill.style.width = `${pct}%`;
 }
 
+let _enriching = false;
+
+function isComicUnclassified(comic) {
+  return !comic.kind && !comic.publisher && (!comic.categories || comic.categories.length === 0);
+}
+
+function updateSyncMetaButton() {
+  const pendingCount = state.comics.filter(isComicUnclassified).length;
+  el.btnSyncMeta.hidden = pendingCount === 0;
+  if (!_enriching) {
+    el.btnSyncMeta.disabled = false;
+    el.btnSyncMeta.querySelector('span').textContent = pendingCount > 0 ? `↻ Identificar (${pendingCount})` : '↻ Identificar';
+  }
+}
+
+async function enrichPendingComics({ force = false } = {}) {
+  if (_enriching) return;
+  const candidates = state.comics.filter((c) => {
+    if (!isComicUnclassified(c)) return false;
+    if (c.metadataSource === 'manual') return false;
+    if (!force && c.metadataCheckedAt) return false;
+    return true;
+  });
+  if (candidates.length === 0) {
+    if (force) showToast('Todas as HQs já estão identificadas.');
+    return;
+  }
+
+  _enriching = true;
+  el.btnSyncMeta.disabled = true;
+  el.btnSyncMeta.hidden = false;
+  let updatedCount = 0;
+
+  try {
+    for (let i = 0; i < candidates.length; i++) {
+      const comic = candidates[i];
+      el.btnSyncMeta.querySelector('span').textContent = `↻ ${i + 1}/${candidates.length}…`;
+      const meta = await fetchComicMetadata(comic.name).catch(() => null);
+      const patch = meta
+        ? {
+            kind: meta.kind || comic.kind || null,
+            publisher: meta.publisher || comic.publisher || null,
+            categories: meta.categories?.length ? meta.categories : (comic.categories || []),
+            author: meta.author || comic.author || null,
+            year: meta.year || comic.year || null,
+            metadataSource: meta.metadataSource || null,
+            metadataCheckedAt: Date.now()
+          }
+        : { metadataCheckedAt: Date.now() };
+
+      const saved = await LibraryRepository.updateMetadata(comic.id, patch);
+      if (saved) {
+        const idx = state.comics.findIndex((c) => c.id === saved.id);
+        if (idx >= 0) state.comics[idx] = saved;
+      }
+      if (meta) {
+        updatedCount++;
+        populateFilterControls();
+        renderShelfView();
+      }
+    }
+    if (updatedCount > 0) {
+      showToast(`${updatedCount} ${updatedCount === 1 ? 'HQ identificada' : 'HQs identificadas'} automaticamente!`);
+    } else if (force) {
+      showToast('Não encontrei novos metadados. Você pode editar em ⋯.');
+    }
+  } finally {
+    _enriching = false;
+    populateFilterControls();
+    renderShelfView();
+  }
+}
+
 // ===================== ESTANTE, PESQUISA E FILTROS =====================
-async function refreshLibrary() {
+async function refreshLibrary({ autoEnrich = true } = {}) {
   state.comics = await LibraryRepository.listComics();
   populateFilterControls();
   renderShelfView();
+  if (autoEnrich) {
+    enrichPendingComics({ force: false }).catch(() => {});
+  }
 }
 
 function populateFilterControls() {
-  const publishers = new Set();
-  const categories = new Set();
-  const kinds = new Set();
+  const publishers = new Map(); // normKey -> { label, count }
+  const categories = new Map(); // normKey -> { label, count }
+  const kinds = new Map();      // normKey -> { label, count }
+
+  const addValue = (map, raw) => {
+    const label = String(raw || '').trim();
+    if (!label) return;
+    const key = normalizeSearchText(label);
+    if (!key) return;
+    const existing = map.get(key);
+    if (existing) existing.count++;
+    else map.set(key, { label, count: 1 });
+  };
 
   for (const comic of state.comics) {
-    if (comic.publisher) publishers.add(comic.publisher);
-    if (comic.kind) kinds.add(comic.kind);
-    for (const cat of comic.categories || []) categories.add(cat);
+    if (comic.publisher) addValue(publishers, comic.publisher);
+    if (comic.kind) addValue(kinds, comic.kind);
+    const seenCats = new Set();
+    for (const cat of comic.categories || []) {
+      const key = normalizeSearchText(cat);
+      if (key && !seenCats.has(key)) {
+        seenCats.add(key);
+        addValue(categories, cat);
+      }
+    }
   }
 
-  // Atualiza selects preservando seleção ativa quando possível.
-  const fillSelect = (selectEl, placeholder, values, currentVal) => {
-    const sorted = [...values].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  // Atualiza selects preservando seleção ativa (case/accent-insensitive) e exibindo contagem.
+  const fillSelect = (selectEl, placeholder, map, currentVal) => {
+    const sorted = [...map.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label, 'pt-BR'));
     selectEl.innerHTML = '';
     const def = document.createElement('option');
     def.value = '';
     def.textContent = placeholder;
     selectEl.appendChild(def);
-    for (const val of sorted) {
+    for (const [key, info] of sorted) {
       const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = val;
+      opt.value = key;
+      opt.textContent = `${info.label} (${info.count})`;
       selectEl.appendChild(opt);
     }
-    selectEl.value = values.has(currentVal) ? currentVal : '';
+    const normCurrent = normalizeSearchText(currentVal);
+    selectEl.value = map.has(normCurrent) ? normCurrent : '';
     return selectEl.value;
   };
 
   state.filters.publisher = fillSelect(el.filterPublisher, 'Editora', publishers, state.filters.publisher);
   state.filters.category = fillSelect(el.filterCategory, 'Categoria', categories, state.filters.category);
 
-  // Chips dinâmicos de tipo (mostra Manhwa/Manhua automaticamente se houver na estante).
+  // Chips dinâmicos de tipo com contagem.
   const chipKinds = [
-    { value: '', label: 'Todos' },
-    { value: 'HQ', label: 'HQs' },
-    { value: 'Mangá', label: 'Mangás' }
+    { value: '', label: 'Todos', count: state.comics.length },
+    { value: 'hq', label: 'HQs', count: kinds.get('hq')?.count || 0 },
+    { value: 'manga', label: 'Mangás', count: kinds.get('manga')?.count || 0 }
   ];
-  if (kinds.has('Manhwa')) chipKinds.push({ value: 'Manhwa', label: 'Manhwas' });
-  if (kinds.has('Manhua')) chipKinds.push({ value: 'Manhua', label: 'Manhuas' });
+  if (kinds.has('manhwa')) {
+    chipKinds.push({ value: 'manhwa', label: 'Manhwas', count: kinds.get('manhwa').count });
+  }
+  if (kinds.has('manhua')) {
+    chipKinds.push({ value: 'manhua', label: 'Manhuas', count: kinds.get('manhua').count });
+  }
 
   el.filterKindChips.innerHTML = '';
   for (const item of chipKinds) {
@@ -278,7 +377,7 @@ function populateFilterControls() {
     btn.type = 'button';
     btn.className = `chip${state.filters.kind === item.value ? ' active' : ''}`;
     btn.dataset.kind = item.value;
-    btn.textContent = item.label;
+    btn.textContent = item.value === '' ? item.label : `${item.label}${item.count ? ` (${item.count})` : ''}`;
     btn.addEventListener('click', () => {
       state.filters.kind = item.value;
       el.filterKindChips.querySelectorAll('.chip').forEach((c) => {
@@ -288,6 +387,8 @@ function populateFilterControls() {
     });
     el.filterKindChips.appendChild(btn);
   }
+
+  updateSyncMetaButton();
 }
 
 function getFilteredComics() {
@@ -295,9 +396,12 @@ function getFilteredComics() {
   const { kind, publisher, category } = state.filters;
 
   return state.comics.filter((comic) => {
-    if (kind && comic.kind !== kind) return false;
-    if (publisher && comic.publisher !== publisher) return false;
-    if (category && !(comic.categories || []).includes(category)) return false;
+    if (kind && normalizeSearchText(comic.kind) !== kind) return false;
+    if (publisher && normalizeSearchText(comic.publisher) !== publisher) return false;
+    if (category) {
+      const hasCat = (comic.categories || []).some((c) => normalizeSearchText(c) === category);
+      if (!hasCat) return false;
+    }
     if (q) {
       const haystack = normalizeSearchText([
         comic.name,
@@ -488,6 +592,7 @@ function setupShelfControls() {
   });
 
   // Filtros
+  el.btnSyncMeta.addEventListener('click', () => enrichPendingComics({ force: true }));
   el.filterPublisher.addEventListener('change', () => {
     state.filters.publisher = el.filterPublisher.value;
     renderShelfView();
@@ -1090,7 +1195,6 @@ function setupStageGestures() {
   let pinch = null;
 
   const beginPinch = (t0, t1) => {
-    state.pageFlip?.clearDragPreview(false);
     const rect = el.readerStage.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -1157,9 +1261,6 @@ function setupStageGestures() {
         state.zoom.ty = single.startTy + dy;
         clampZoom();
         applyZoom(false);
-      } else if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.1) {
-        // Preview 3D sutil acompanhando o dedo durante o swipe horizontal.
-        state.pageFlip?.setDragPreview(dx, el.readerStage.clientWidth);
       }
     }
   }, { passive: false });
@@ -1210,15 +1311,12 @@ function setupStageGestures() {
       } else {
         goBackward();
       }
-    } else if (wasMoved) {
-      state.pageFlip?.clearDragPreview(true);
     }
   };
   el.readerStage.addEventListener('touchend', onTouchEnd, { passive: true });
   el.readerStage.addEventListener('touchcancel', () => {
     pinch = null;
     single = null;
-    state.pageFlip?.clearDragPreview(true);
   }, { passive: true });
 
   // Mouse / Trackpad: zoom com scroll/pinch e arraste quando com zoom

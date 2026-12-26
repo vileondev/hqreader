@@ -29,7 +29,7 @@
 //   checksum: string | null
 // }
 
-import { Storage, getStorageEstimate } from './storage.js?v=8';
+import { Storage, getStorageEstimate } from './storage.js?v=9';
 
 function inferFormat(record) {
   if (record.format) return String(record.format).toUpperCase();
@@ -67,6 +67,7 @@ export function normalizeComicRecord(raw = {}) {
     author: raw.author ? String(raw.author).trim() : null,
     year: Number.isFinite(Number(raw.year)) && Number(raw.year) > 0 ? Number(raw.year) : null,
     metadataSource: raw.metadataSource || null,
+    metadataCheckedAt: raw.metadataCheckedAt || null,
     addedAt: raw.addedAt || now,
     updatedAt: raw.updatedAt || raw.addedAt || now,
     checksum: raw.checksum || null

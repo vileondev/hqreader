@@ -14,7 +14,7 @@
 // incremente CACHE_VERSION — isso dispara o 'activate' que limpa o cache
 // antigo e evita assets obsoletos presos no dispositivo do usuário.
 
-const CACHE_VERSION = 'hq-reader-shell-v8';
+const CACHE_VERSION = 'hq-reader-shell-v9';
 const APP_SHELL = [
   './',
   './index.html',

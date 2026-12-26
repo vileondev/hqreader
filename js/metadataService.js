@@ -108,9 +108,11 @@ export function cleanComicTitle(rawName) {
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\{[^}]*\}/g, ' ')
-    .replace(/\b(vol(?:ume)?\.?\s*\d+|v\d+|ch(?:ap(?:ter)?)?\.?\s*\d+|cap(?:[ií]tulo)?\.?\s*\d+|ed(?:i[cç][aã]o)?\.?\s*\d+|#\d+|digital|scan|pt-?br|br|hq|manga|mang[aá])\b/gi, ' ')
+    .replace(/\b(vol(?:ume)?\.?\s*\d+|v\.?\s*\d+|ch(?:ap(?:ter)?)?\.?\s*\d+|cap(?:[ií]tulo)?\.?\s*\d+|t(?:omo)?\.?\s*\d+|ed(?:i[cç][aã]o)?\.?\s*\d+|#\d+|digital|scan|pt-?br|br|hq|manga|mang[aá])\b/gi, ' ')
     .replace(/[._-]+/g, ' ')
     .replace(/\s+/g, ' ')
+    // Remove numeração de edição/capítulo no final (ex.: "One Piece 01", "Spider Man 001").
+    .replace(/\s+(?:0\d{1,3}|\d{1,4}\s*[-–]\s*\d{1,4})$/, '')
     .trim();
 }
 
@@ -148,7 +150,7 @@ function translateCategory(name) {
   return null;
 }
 
-const IGNORED_PUBLISHERS_RE = /independently published|createspace|amazon|lulu|blurb|unknown|self[- ]publish|s\.n\./i;
+const IGNORED_PUBLISHERS_RE = /independently published|createspace|amazon|lulu|blurb|unknown|self[- ]publish|s\.n\.|turtleback|paw prints|library bound|capstone|enslow|abdo|gareth stevens|perfection learning/i;
 
 function pickPublisher(list) {
   if (!Array.isArray(list) || !list.length) return null;
@@ -232,10 +234,11 @@ async function queryAniList(query) {
   const gql = `
     query ($search: String) {
       Page(perPage: 5) {
-        media(type: MANGA, search: $search) {
+        media(type: MANGA, search: $search, sort: [SEARCH_MATCH, POPULARITY_DESC]) {
           title { romaji english native }
           countryOfOrigin
           genres
+          popularity
           startDate { year }
           staff(perPage: 2) { edges { node { name { full } } } }
         }
@@ -255,16 +258,18 @@ async function queryAniList(query) {
 
   const items = data?.data?.Page?.media || [];
   let best = null;
-  let bestScore = 0;
+  let bestRank = 0;
   for (const item of items) {
     const titles = [item.title?.romaji, item.title?.english, item.title?.native];
     const score = Math.max(...titles.map((t) => titleScore(query, t)));
-    if (score > bestScore) {
-      bestScore = score;
-      best = item;
+    if (score < 0.45) continue;
+    const popBoost = Math.min(0.15, (item.popularity || 0) / 250000);
+    if (score + popBoost > bestRank) {
+      bestRank = score + popBoost;
+      best = { ...item, _score: score };
     }
   }
-  if (!best || bestScore < 0.45) return null;
+  if (!best) return null;
 
   const countryKind = { JP: 'Mangá', KR: 'Manhwa', CN: 'Manhua', TW: 'Manhua' };
   const kind = countryKind[best.countryOfOrigin] || 'Mangá';
@@ -272,7 +277,8 @@ async function queryAniList(query) {
   const author = best.staff?.edges?.[0]?.node?.name?.full || null;
 
   return {
-    score: bestScore,
+    score: best._score,
+    popularity: best.popularity || 0,
     kind,
     publisher: null,
     categories,
@@ -342,17 +348,30 @@ export async function fetchComicMetadata(rawTitle) {
 
   if (!mangaHit && !comicHit) return null;
 
-  // Escolhe a fonte principal mais confiável, mas enriquece editora/categorias cruzando as duas.
-  const primary = (mangaHit && (!comicHit || mangaHit.score >= comicHit.score)) ? mangaHit : comicHit;
+  // Se Open Library encontrou HQ ocidental de editora conhecida e o hit de mangá
+  // tem pouca popularidade (ex.: homônimo obscuro como "Sandman"), prioriza Open Library.
+  const comicHasKnownPublisher = !!comicHit?.publisher && KNOWN_PUBLISHERS.some(
+    (p) => comicHit.publisher.toLowerCase().includes(p.toLowerCase())
+  );
+  const mangaIsObscure = mangaHit && (mangaHit.popularity ?? 999999) < 8000;
+
+  let primary;
+  if (comicHit && comicHasKnownPublisher && mangaIsObscure && comicHit.score >= 0.7) {
+    primary = comicHit;
+  } else if (mangaHit && (!comicHit || mangaHit.score >= comicHit.score)) {
+    primary = mangaHit;
+  } else {
+    primary = comicHit;
+  }
   const secondary = primary === mangaHit ? comicHit : mangaHit;
 
   const categories = [
-    ...new Set([...(primary.categories || []), ...(secondary?.categories || [])])
+    ...new Set([...(primary.categories || []), ...(secondary && !mangaIsObscure ? secondary.categories || [] : [])])
   ].slice(0, 5);
 
   return {
     kind: primary.kind || secondary?.kind || 'HQ',
-    publisher: primary.publisher || secondary?.publisher || null,
+    publisher: primary.publisher || (secondary?.score >= 0.8 ? secondary.publisher : null) || null,
     categories,
     author: primary.author || secondary?.author || null,
     year: primary.year || secondary?.year || null,
